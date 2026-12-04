@@ -5,9 +5,6 @@
 #include <cstring>
 #include <limits>
 #include <type_traits>
-#if (defined(_M_X64) || defined(__x86_64__)) && !defined(CHFLOAT_FORCE_PORTABLE)
-#include <xmmintrin.h>
-#endif
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64)) && !defined(CHFLOAT_FORCE_PORTABLE)
 #include <intrin.h>
 #endif
@@ -84,27 +81,58 @@ inline u64 load_u64_unaligned(const char* p) noexcept {
   return v;
 #endif
 }
-inline bool all_8_digits(u64 v) noexcept {
-  return (((v + 0x4646464646464646ULL) | (v - 0x3030303030303030ULL)) & 0x8080808080808080ULL) == 0;
+inline u64 digit_errors(u64 v) noexcept {
+  return ((v + 0x4646464646464646ULL) | (v - 0x3030303030303030ULL)) & 0x8080808080808080ULL;
+}
+inline bool all_8_digits(u64 v) noexcept { return digit_errors(v) == 0; }
+inline int decimal_prefix_length(u64 errors) noexcept {
+  // Lower valid lanes cannot carry or borrow into the first invalid byte.
+  return (63 - lz64(errors & (0 - errors))) / 8;
 }
 inline u32 parse_8_digits(u64 v) noexcept {
   v -= 0x3030303030303030ULL;
   v = (v * 10 + (v >> 8)) & 0x00ff00ff00ff00ffULL;
-  v = (v * 100 + (v >> 16)) & 0x0000ffff0000ffffULL;
-  return u32(v * 10000 + (v >> 32));
+  // Sum the even and odd digit pairs with two independent products.
+  constexpr u64 pairs = 0x000000ff000000ffULL;
+  const u64 even = (v & pairs) * ((u64(1000000) << 32) + 100);
+  const u64 odd = ((v >> 16) & pairs) * ((u64(10000) << 32) + 1);
+  return u32((even + odd) >> 32);
 }
-// Hexadecimal counterparts of the decimal block helpers. The validator accepts
-// only ASCII bytes; for those, all lanes stay below 0x80, so the two range
-// probes are carry-free additions and remain exact per byte.
-inline bool all_8_hex(u64 v) noexcept {
-  constexpr u64 ones = 0x0101010101010101ULL;
-  constexpr u64 highs = 0x8080808080808080ULL;
-  if (v & highs) return false;
-  const u64 upper = v & 0xdfdfdfdfdfdfdfdfULL; // letters become 'A'-'F'
-  const u64 digit = ((v + ones * 0x50) & ~(v + ones * 0x46)) & highs;
-  const u64 alpha = ((upper + ones * 0x3f) & ~(upper + ones * 0x39)) & highs;
-  return (digit | alpha) == highs;
+inline constexpr u64 byte_ones = 0x0101010101010101ULL;
+inline constexpr u64 byte_highs = 0x8080808080808080ULL;
+// On ASCII input the additions do not carry between lanes. Only the high
+// bit of each result byte is meaningful.
+inline u64 ascii_range_lanes(u64 word, unsigned low, unsigned high) noexcept {
+  return (word + byte_ones * (128 - low)) & ~(word + byte_ones * (127 - high));
 }
+inline bool is_space_ascii(unsigned char c) noexcept {
+  return c == ' ' || (c >= '\t' && c <= '\r');
+}
+CHFLOAT_NOINLINE inline const char* skip_space_run(const char* first, const char* last) noexcept {
+  while (last - first >= 8) {
+    const u64 word = load_u64_unaligned(first);
+    if (word & byte_highs) break;
+    const u64 valid = ascii_range_lanes(word, ' ', ' ') | ascii_range_lanes(word, '\t', '\r');
+    if ((valid & byte_highs) != byte_highs) break;
+    first += 8;
+  }
+  while (first != last && is_space_ascii(static_cast<unsigned char>(*first))) ++first;
+  return first;
+}
+inline const char* skip_leading_ascii_spaces(const char* first, const char* last) noexcept {
+  if (first == last || static_cast<unsigned char>(*first) > ' ') return first;
+  if (is_space_ascii(static_cast<unsigned char>(*first))) {
+    ++first;
+    if (first != last && is_space_ascii(static_cast<unsigned char>(*first))) return skip_space_run(first, last);
+  }
+  return first;
+}
+inline u64 hex_errors(u64 word) noexcept {
+  const u64 upper = word & 0xdfdfdfdfdfdfdfdfULL;
+  const u64 valid = ascii_range_lanes(word, '0', '9') | ascii_range_lanes(upper, 'A', 'F');
+  return (word | ~valid) & byte_highs;
+}
+inline bool all_8_hex(u64 word) noexcept { return hex_errors(word) == 0; }
 inline u32 parse_8_hex(u64 v) noexcept {
   u64 t = v | 0x2020202020202020ULL; // letters become 'a'-'f', digits unchanged
   t = (t & 0x0f0f0f0f0f0f0f0fULL) + 9 * ((t >> 6) & 0x0101010101010101ULL);
@@ -114,13 +142,37 @@ inline u32 parse_8_hex(u64 v) noexcept {
 }
 inline unsigned digit(char c) noexcept { return unsigned(static_cast<unsigned char>(c)) - '0'; }
 inline bool is_digit(char c) noexcept { return digit(c) < 10; }
-inline const char* skip_zeroes(const char* p, const char* last) noexcept {
+CHFLOAT_NOINLINE inline const char* skip_zeroes(const char* p, const char* last) noexcept {
+  constexpr u64 zeroes = 0x3030303030303030ULL;
+  while (last - p >= 32) {
+    const u64 changed = (load_u64_unaligned(p) ^ zeroes) | (load_u64_unaligned(p + 8) ^ zeroes) |
+                        (load_u64_unaligned(p + 16) ^ zeroes) | (load_u64_unaligned(p + 24) ^ zeroes);
+    if (changed) break;
+    p += 32;
+  }
   while (last - p >= 8 && load_u64_unaligned(p) == 0x3030303030303030ULL) p += 8;
   while (p != last && *p == '0') ++p;
   return p;
 }
+inline unsigned max_digit_32(const char* p) noexcept {
+  unsigned char maximum = 0;
+  for (int i = 0; i < 32; ++i) {
+    const auto v = static_cast<unsigned char>(p[i] - '0');
+    if (v > maximum) maximum = v;
+  }
+  return maximum;
+}
 inline const char* skip_decimal_digits(const char* p, const char* last) noexcept {
-  while (last - p >= 8 && all_8_digits(load_u64_unaligned(p))) p += 8;
+  while (last - p >= 32) {
+    const unsigned maximum = max_digit_32(p);
+    if (maximum > 9) break;
+    p += 32;
+  }
+  while (last - p >= 8) {
+    const u64 errors = digit_errors(load_u64_unaligned(p));
+    if (errors) return p + decimal_prefix_length(errors);
+    p += 8;
+  }
   while (p != last && is_digit(*p)) ++p;
   return p;
 }
@@ -128,8 +180,7 @@ inline const char* skip_decimal_digits(const char* p, const char* last) noexcept
 // significand still has room for a full block. `digits` counts the significant
 // digits accumulated so far and is updated in place, so the fixed-width block
 // and the per-digit tail share one budget and the significand cannot wrap.
-CHFLOAT_FORCEINLINE u64 append_decimal_digits(u64 mant, const char*& p, const char* last,
-                                              int& digits) noexcept {
+inline u64 append_decimal_digits(u64 mant, const char*& p, const char* last, int& digits) noexcept {
   while (digits <= 11 && last - p >= 8) {
     const u64 word = load_u64_unaligned(p);
     if (!all_8_digits(word)) break;
@@ -146,8 +197,13 @@ CHFLOAT_FORCEINLINE u64 append_decimal_digits(u64 mant, const char*& p, const ch
 // Consume decimal digits that no longer fit the significand, recording whether
 // any of them was nonzero. Every eight-digit block is tested with one load, and
 // the sticky bit is folded into a register instead of a field of `decimal`.
-CHFLOAT_FORCEINLINE const char* drop_decimal_digits(const char* p, const char* last,
-                                                    u64& sticky) noexcept {
+CHFLOAT_NOINLINE inline const char* drop_decimal_digits(const char* p, const char* last, u64& sticky) noexcept {
+  while (last - p >= 32) {
+    const unsigned maximum = max_digit_32(p);
+    if (maximum > 9) break;
+    sticky |= maximum;
+    p += 32;
+  }
   while (last - p >= 8) {
     const u64 word = load_u64_unaligned(p);
     if (!all_8_digits(word)) break;
@@ -159,34 +215,49 @@ CHFLOAT_FORCEINLINE const char* drop_decimal_digits(const char* p, const char* l
 }
 inline i64 saturated_add(i64 a, i64 b) noexcept {
   constexpr i64 hi = (std::numeric_limits<i64>::max)(), lo = (std::numeric_limits<i64>::min)();
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(CHFLOAT_FORCE_PORTABLE)
+  i64 result;
+  return __builtin_add_overflow(a, b, &result) ? (b < 0 ? lo : hi) : result;
+#else
   if (b > 0 && a > hi - b) return hi;
   if (b < 0 && a < lo - b) return lo;
   return a + b;
+#endif
 }
-inline const char* read_exponent(const char* p, const char* last, i64& exponent) noexcept {
-  bool neg = false;
-  if (p != last && (*p == '+' || *p == '-')) { neg = *p == '-'; ++p; }
-  if (p == last || !is_digit(*p)) return nullptr;
-  if (*p == '0') {
-    p = skip_zeroes(p, last);
-    if (p == last || !is_digit(*p)) return p;
-  }
+CHFLOAT_NOINLINE inline const char* read_long_exponent(const char* p, const char* last,
+                                                     i64 value, bool neg, i64& exponent) noexcept {
   constexpr i64 cap = (std::numeric_limits<i64>::max)();
-  // The first two digits cannot overflow, and cover common scientific input.
-  i64 value = digit(*p++);
-  if (p != last && is_digit(*p)) {
-    value = value * 10 + digit(*p++);
-    while (p != last && is_digit(*p)) {
+  if (value == 0) p = skip_zeroes(p, last);
+  const char* end = skip_decimal_digits(p, last);
+  if (end - p > 19) {
+    value = cap;
+  } else {
+    while (p != end) {
       const unsigned d = digit(*p++);
       if (value > cap / 10 || (value == cap / 10 && d > unsigned(cap % 10))) {
         value = cap;
-        p = skip_decimal_digits(p, last);
         break;
       }
       value = value * 10 + d;
     }
   }
   exponent = saturated_add(exponent, neg ? -value : value);
+  return end;
+}
+inline const char* read_exponent(const char* first, const char* last, i64& exponent) noexcept {
+  if (first == last) return nullptr;
+  const bool neg = *first == '-';
+  const char* p = first + (neg || *first == '+');
+  if (p == last || !is_digit(*p)) return nullptr;
+  int magnitude = int(digit(*p++));
+  if (p != last && is_digit(*p)) {
+    magnitude = magnitude * 10 + int(digit(*p++));
+    if (p != last && is_digit(*p)) {
+      magnitude = magnitude * 10 + int(digit(*p++));
+      if (p != last && is_digit(*p)) return read_long_exponent(p, last, magnitude, neg, exponent);
+    }
+  }
+  exponent = saturated_add(exponent, neg ? -magnitude : magnitude);
   return p;
 }
 
@@ -198,7 +269,8 @@ struct decimal {
   bool truncated = false;
   bool valid = false;
 };
-CHFLOAT_FORCEINLINE decimal finish_decimal(decimal d, const char* p, const char* last, unsigned fmt) noexcept {
+CHFLOAT_FORCEINLINE void finish_decimal(decimal& d, const char* last, unsigned fmt) noexcept {
+  const char* p = d.ptr;
   bool has_exponent = false;
   if (d.valid && fmt != 2 && p != last && (*p == 'e' || *p == 'E')) {
     if (const char* end = read_exponent(p + 1, last, d.exp10)) {
@@ -208,56 +280,91 @@ CHFLOAT_FORCEINLINE decimal finish_decimal(decimal d, const char* p, const char*
   }
   if (fmt == 1 && !has_exponent) d.valid = false;
   d.ptr = p;
-  return d;
 }
-CHFLOAT_FORCEINLINE decimal scan_decimal(const char* p, const char* last, unsigned fmt) noexcept {
-  decimal d{};
-  const char* integer = p;
-  // Leading zeroes never consume the significant-digit budget.
-  if (p != last && *p == '0') p = skip_zeroes(p, last);
-  if (last - p <= 19) {
-    // The bounded range cannot overflow the significand; omit per-digit budget
-    // checks and tail scanning for short numbers. Fixed-width blocks do not pay
-    // off here: most short numbers never fill one, and the extra probe costs
-    // more than the digits it would batch.
-    const char* significant = p;
-    while (p != last && is_digit(*p)) d.mant = d.mant * 10 + digit(*p++);
-    d.digits = int(p - significant);
-    d.valid = p != integer;
-    if (p != last && *p == '.') {
-      const char* fraction = ++p;
-      if (!d.mant) p = skip_zeroes(p, last);
-      const char* significant_fraction = p;
-      while (p != last && is_digit(*p)) d.mant = d.mant * 10 + digit(*p++);
-      d.digits += int(p - significant_fraction);
-      d.exp10 = fraction - p;
-      d.valid |= p != fraction;
+// The caller checked all sixteen bytes for digits or periods. Among those
+// characters only the period has bit 4 clear. Shift the preceding digits
+// left by one byte and fill the lowest lane with ASCII zero.
+inline bool decimal_head(const char* p, decimal& d, bool& fraction) noexcept {
+  u64 head = load_u64_unaligned(p), tail = load_u64_unaligned(p + 8);
+  const u64 first = (~head >> 4) & byte_ones, second = (~tail >> 4) & byte_ones;
+  const u64 mark = first | second;
+  if (mark) {
+    if ((first && second) || (mark & (mark - 1))) return false;
+    const u64 below = mark - 1;
+    u64& word = first ? head : tail;
+    word = (word & ~(below | (mark * 255))) | ((word & below) << 8);
+    if (first) {
+      head |= '0';
+    } else {
+      tail |= head >> 56;
+      head = (head << 8) | '0';
     }
-    return finish_decimal(d, p, last, fmt);
+    fraction = true;
+    d.exp10 = -(lz64(mark) / 8 + (first ? 8 : 0));
   }
-  d.mant = append_decimal_digits(0, p, last, d.digits);
-  const char* dropped = p;
+  d.mant = u64(parse_8_digits(head)) * 100000000 + parse_8_digits(tail);
+  d.digits = 16 - int(fraction);
+  d.valid = true;
+  return true;
+}
+CHFLOAT_NOINLINE inline decimal scan_long_decimal(const char* integer, const char* p, const char* last) noexcept {
+  decimal d{};
+  bool fraction = false;
+  if (is_digit(*p) && decimal_head(p, d, fraction)) p += 16;
   u64 sticky = 0;
-  p = drop_decimal_digits(p, last, sticky);
-  d.exp10 = p - dropped;
-  bool any = p != integer;
-  if (p != last && *p == '.') {
-    const char* fraction = ++p;
-    if (d.mant == 0) {
-      const char* zeroes = p;
-      p = skip_zeroes(p, last);
-      d.exp10 -= p - zeroes;
-    }
-    const char* fraction_digits = p;
+  if (!fraction) {
     d.mant = append_decimal_digits(d.mant, p, last, d.digits);
-    d.exp10 -= p - fraction_digits;
-    // Discarded fractional digits do not change the prefix's exponent.
-    p = drop_decimal_digits(p, last, sticky);
-    any |= p != fraction;
+    const char* dropped = p;
+    if (d.digits == 19) p = drop_decimal_digits(p, last, sticky);
+    d.exp10 = p - dropped;
+    d.valid = p != integer;
+    fraction = p != last && *p == '.';
+    if (fraction) ++p;
+  }
+  if (fraction) {
+    const char* start = p;
+    if (!d.mant && p != last && *p == '0') p = skip_zeroes(p, last);
+    d.mant = append_decimal_digits(d.mant, p, last, d.digits);
+    d.exp10 -= p - start;
+    if (d.digits == 19) p = drop_decimal_digits(p, last, sticky);
+    d.valid |= p != start;
   }
   d.truncated = sticky != 0;
-  d.valid = any;
-  return finish_decimal(d, p, last, fmt);
+  d.ptr = p;
+  return d;
+}
+
+CHFLOAT_FORCEINLINE decimal scan_decimal(const char* p, const char* last) noexcept {
+  const char* start = p;
+  if (last - p > 19 && *p == '0') p = skip_zeroes(p, last);
+  if (last - p > 19) {
+    // A delimiter in the first block bounds the significand even when the
+    // caller supplies the entire remaining document. Exponents are read later.
+    bool short_prefix = false;
+    for (int i = 0; i < 16; ++i) short_prefix |= !is_digit(p[i]) && p[i] != '.';
+    if (!short_prefix) return scan_long_decimal(start, p, last);
+  }
+  // Even counting leading zeroes, nineteen decimal digits fit in uint64_t.
+  u64 mant = 0;
+  if (last - p >= 8) {
+    u32 word = u32(load_u64_unaligned(p));
+    if ((((word + 0x46464646u) | (word - 0x30303030u)) & 0x80808080u) == 0) {
+      word -= 0x30303030u;
+      word = (word * 10 + (word >> 8)) & 0x00ff00ffu;
+      mant = (word & 255) * 100 + (word >> 16);
+      p += 4;
+    }
+  }
+  while (p != last && is_digit(*p)) mant = mant * 10 + digit(*p++);
+  bool valid = p != start;
+  i64 exponent = 0;
+  if (p != last && *p == '.') {
+    const char* fraction = ++p;
+    while (p != last && is_digit(*p)) mant = mant * 10 + digit(*p++);
+    exponent = fraction - p;
+    valid |= p != fraction;
+  }
+  return {mant, exponent, p, 0, false, valid};
 }
 
 template <class T> struct binary_traits {
@@ -282,50 +389,21 @@ template <class T> inline T from_bits(u64 bits) noexcept {
   std::memcpy(&value, &u, sizeof(value));
   return value;
 }
-inline u32 read_fpcr() noexcept {
-#if defined(_MSC_VER) && defined(_M_ARM64) && !defined(CHFLOAT_FORCE_PORTABLE)
-  return static_cast<u32>(_ReadStatusReg(ARM64_FPCR));
-#elif defined(__aarch64__) && !defined(CHFLOAT_FORCE_PORTABLE)
-  u64 value;
-  __asm__ __volatile__("mrs %0, fpcr" : "=r"(value));
-  return static_cast<u32>(value);
-#else
-  return 0;
-#endif
-}
-inline bool nearest_rounding_without_traps() noexcept {
-#if (defined(_M_X64) || (defined(__x86_64__) && defined(__SSE2_MATH__))) && !defined(CHFLOAT_FORCE_PORTABLE) && !defined(__FAST_MATH__) && !defined(_M_FP_FAST)
-  // Check the actual SSE rounding mode and exception masks on every call.
-  // Directed rounding or unmasked exceptions use the integer conversion path.
-  return (_mm_getcsr() & 0x7f80u) == 0x1f80u;
-#elif (defined(_M_ARM64) || defined(__aarch64__)) && !defined(CHFLOAT_FORCE_PORTABLE) && !defined(__FAST_MATH__) && !defined(_M_FP_FAST)
-  // Same check against the AArch64 control register: RMode must be round to
-  // nearest, ties to even (bits 23:22), and every exception trap disabled
-  // (IDE, IXE, UFE, OFE, DZE, IOE). Flush-to-zero is irrelevant here: the
-  // shortcut only scales values of magnitude 1e-2 and above.
-  constexpr u32 checked = (u32(3) << 22) | (u32(1) << 15) | (u32(0x1f) << 8);
-  return (read_fpcr() & checked) == 0;
-#else
-  return false;
-#endif
-}
 struct binary { u64 bits; bool uncertain; bool tail_ambiguous = false; };
-template <class T, bool NonzeroExponent = false>
-CHFLOAT_FORCEINLINE binary compute_binary(int q, u64 w, bool truncated = false) noexcept {
+template <class T>
+CHFLOAT_NOINLINE inline binary compute_binary(int q, u64 w, bool truncated = false) noexcept {
   using B = binary_traits<T>;
   const int z = lz64(w);
-  if constexpr (!NonzeroExponent) {
-    if (q == 0) {
-      const int top = 63 - z;
-      const int shift = top - B::fraction;
-      u64 m = shift <= 0 ? w << -shift : w >> shift;
-      if (shift > 0) {
-        const u64 remainder = w & ((u64(1) << shift) - 1);
-        const u64 halfway = u64(1) << (shift - 1);
-        m += remainder > halfway || (remainder == halfway && (truncated || (m & 1)));
-      }
-      return {(u64(top + B::bias) << B::fraction) + m - B::hidden, false};
+  if (q == 0) {
+    const int top = 63 - z;
+    const int shift = top - B::fraction;
+    u64 m = shift <= 0 ? w << -shift : w >> shift;
+    if (shift > 0) {
+      const u64 remainder = w & ((u64(1) << shift) - 1);
+      const u64 halfway = u64(1) << (shift - 1);
+      m += remainder > halfway || (remainder == halfway && (truncated || (m & 1)));
     }
+    return {(u64(top + B::bias) << B::fraction) + m - B::hidden, false};
   }
   const u64 normalized = w << z;
   const auto& c = pow5_table[q - pow5_smallest_q];
@@ -352,7 +430,7 @@ CHFLOAT_FORCEINLINE binary compute_binary(int q, u64 w, bool truncated = false) 
   static_assert(217706LL * pow5_smallest_q >= -(1LL << 27) &&
                 217706LL * pow5_largest_q < (1LL << 27), "cached exponent exceeds floor-division bounds");
   const int product = 217706 * q;
-  int e = int(u32(product + (1 << 27)) >> 16) - 2048 + 63 + upper - z + B::bias;
+  const int e = int(u32(product + (1 << 27)) >> 16) - 2048 + 63 + upper - z + B::bias;
   // A discarded decimal tail is strictly between 0 and 1 mantissa unit.
   // In this normalized product it can advance the high word by at most 2^z;
   // one extra unit covers the cached-product approximation. A 19-digit
@@ -380,18 +458,69 @@ CHFLOAT_FORCEINLINE binary compute_binary(int q, u64 w, bool truncated = false) 
   }
   constexpr int min_tie = B::fraction == 52 ? -4 : -17;
   constexpr int max_tie = B::fraction == 52 ? 23 : 10;
-  if ((m & 3) == 1 && q >= min_tie && q <= max_tie && p.lo <= 1 && (m << shift) == p.hi) m &= ~u64(1);
-  m = (m + (m & 1)) >> 1;
-  if (m >= 2 * B::hidden) { m = B::hidden; ++e; }
-  if (e >= 2 * B::bias + 1) return {B::infinity, uncertain, tail_ambiguous};
-  return {(u64(e) << B::fraction) | (m & (B::hidden - 1)), uncertain, tail_ambiguous};
+  if (p.lo <= 1 && (m & 3) == 1 && q >= min_tie && q <= max_tie && (m << shift) == p.hi) m &= ~u64(1);
+  m = (m + 1) >> 1;
+  // The hidden bit supplies one exponent unit; a rounding carry supplies two.
+  return {(u64(e - 1) << B::fraction) + m, uncertain, tail_ambiguous};
 }
 
+// Read a group of significand digits, crossing a decimal point or padding
+// with zeroes at the exponent/end. Both exact midpoint comparisons use this.
+CHFLOAT_NOINLINE inline u32 midpoint_digits(const char*& p, const char* end, int count) noexcept {
+  u32 input = 0;
+  while (count) {
+    if (p != end && *p == '.') ++p;
+    if (count >= 8 && end - p >= 8) {
+      const u64 word = load_u64_unaligned(p);
+      if (all_8_digits(word)) {
+        input = input * 100000000 + parse_8_digits(word);
+        p += 8;
+        count -= 8;
+        continue;
+      }
+    }
+    input = input * 10 + (p != end && is_digit(*p) ? digit(*p++) : 0);
+    --count;
+  }
+  return input;
+}
+inline const char* skip_significand_zeroes(const char* p, const char* end) noexcept {
+  p = skip_zeroes(p, end);
+  return p != end && *p == '.' ? skip_zeroes(p + 1, end) : p;
+}
 // Compare the entire decimal input with the exact midpoint above `lower`.
 // Binary64 midpoints fit 768 decimal digits; binary32 fits 113. Scratch storage
 // is 86 base-1e9 limbs (344 bytes) or 13 limbs (52 bytes), independent of input.
 CHFLOAT_NOINLINE inline int compare_decimal_midpoint(const decimal& d, const char* first,
     const char* end, u64 coefficient, int power, u32* limbs) noexcept {
+  if (d.truncated && d.exp10 <= 0 && d.exp10 >= -27) {
+    const int k = -int(d.exp10);
+    const int shift = 63 - ((217706 * k) >> 16) - power;
+    if (shift > 0 && shift < 64) {
+      // The cached high word is exactly 5^k shifted left for k <= 27.
+      // Scaling the midpoint by 10^k aligns its integer part with d.mant.
+      const auto product = mul_64x64_to_128(coefficient, pow5_table[k - pow5_smallest_q].hi);
+      if ((product.hi >> shift) != 0) return -1;
+      const u64 whole = (product.hi << (64 - shift)) | (product.lo >> shift);
+      if (whole != d.mant) return d.mant < whole ? -1 : 1;
+      const u64 mask = (u64(1) << shift) - 1;
+      u64 remainder = product.lo & mask;
+      if (!remainder) return 1;
+      const char* p = skip_significand_zeroes(first, end);
+      // Truncation guarantees nineteen digits, optionally crossing one point.
+      const char* after = p + 19;
+      p = after + (skip_decimal_digits(p, after) != after);
+      while (remainder) {
+        const auto next = mul_64x64_to_128(remainder, 100000000);
+        const u64 expected = (next.hi << (64 - shift)) | (next.lo >> shift);
+        remainder = next.lo & mask;
+        const u32 input = midpoint_digits(p, end, 8);
+        if (input != expected) return input < expected ? -1 : 1;
+      }
+      p = skip_significand_zeroes(p, end);
+      return p != end && is_digit(*p) ? 1 : 0;
+    }
+  }
   const int scale = power < 0 ? power : 0;
   int used = 0;
   for (u64 n = coefficient; n; n /= 1000000000) limbs[used++] = u32(n % 1000000000);
@@ -409,45 +538,28 @@ CHFLOAT_NOINLINE inline int compare_decimal_midpoint(const decimal& d, const cha
     while (power >= 12) { multiply(244140625); power -= 12; }
     u32 factor = 1;
     while (power--) factor *= 5;
-    multiply(factor);
+    if (factor != 1) multiply(factor);
   } else {
     while (power >= 29) { multiply(u32(1) << 29); power -= 29; }
-    multiply(u32(1) << power);
+    if (power) multiply(u32(1) << power);
   }
   int top_digits = 1;
   for (u32 top = limbs[used - 1]; top >= 10; top /= 10) ++top_digits;
   const i64 order = (used - 1) * 9 + top_digits + scale;
-  const i64 input_order = d.exp10 + d.digits; // Called only for bounded exp10.
+  int digits = d.digits;
+  if (!digits) {
+    for (u64 n = d.mant; n; n /= 10) ++digits;
+  }
+  const i64 input_order = d.exp10 + digits; // Called only for bounded exp10.
   if (input_order != order) return input_order < order ? -1 : 1;
-  const char* p = skip_zeroes(first, end);
-  if (p != end && *p == '.') p = skip_zeroes(p + 1, end);
+  const char* p = skip_significand_zeroes(first, end);
   for (int i = used - 1; i >= 0; --i) {
-    u32 input = 0;
-    int remaining = top_digits;
-    while (remaining) {
-      if (p != end && *p == '.') ++p;
-      if (remaining >= 8 && end - p >= 8) {
-        const u64 word = load_u64_unaligned(p);
-        if (all_8_digits(word)) {
-          input = input * 100000000 + parse_8_digits(word);
-          p += 8;
-          remaining -= 8;
-          continue;
-        }
-      }
-      input = input * 10 + (p == end ? 0 : digit(*p++));
-      --remaining;
-    }
+    const u32 input = midpoint_digits(p, end, top_digits);
     if (input != limbs[i]) return input < limbs[i] ? -1 : 1;
     top_digits = 9;
   }
-  while (p != end) {
-    if (*p == '.') { ++p; continue; }
-    const char* next = skip_zeroes(p, end);
-    if (next == p) return 1;
-    p = next;
-  }
-  return 0;
+  p = skip_significand_zeroes(p, end);
+  return p != end && is_digit(*p) ? 1 : 0;
 }
 template <class T> inline int compare_midpoint(const decimal& d, const char* first, const char* end, u64 lower) noexcept {
   using B = binary_traits<T>;
@@ -463,11 +575,11 @@ template <class T> inline int compare_midpoint(const decimal& d, const char* fir
 template <class T> CHFLOAT_NOINLINE inline u64 correct_rounding(const decimal& d, const char* first, u64 bits,
                                                               bool check_lower) noexcept {
   using B = binary_traits<T>;
-  const char* end = skip_decimal_digits(first, d.ptr);
-  if (end != d.ptr && *end == '.') end = skip_decimal_digits(end + 1, d.ptr);
+  const char* end = d.ptr;
   if (check_lower && bits != 0) {
     const int below = compare_midpoint<T>(d, first, end, bits - 1);
-    if (below < 0 || (below == 0 && (bits & 1))) return bits - 1;
+    if (below < 0) return bits - 1;
+    if (below == 0) return bits - (bits & 1);
   }
   if (bits != B::infinity) {
     const int above = compare_midpoint<T>(d, first, end, bits);
@@ -477,15 +589,58 @@ template <class T> CHFLOAT_NOINLINE inline u64 correct_rounding(const decimal& d
 }
 template <class T> CHFLOAT_NOINLINE inline bool tail_changes_rounding(int q, u64 w, u64 bits) noexcept {
   // q == 0 is handled exactly using the decimal sticky bit in the caller.
-  const auto upper = compute_binary<T, true>(q, w + 1);
+  const auto upper = compute_binary<T>(q, w + 1);
   return upper.uncertain || upper.bits != bits;
 }
 
+struct digit_lookup {
+  unsigned char values[256]{};
+  constexpr digit_lookup() noexcept {
+    for (unsigned c = 0; c < 256; ++c) {
+      const unsigned d = c - '0', a = (c | 0x20u) - 'a';
+      values[c] = static_cast<unsigned char>(d < 10 ? d : a < 26 ? a + 10 : 255);
+    }
+  }
+};
+inline constexpr digit_lookup integer_digits{};
 inline unsigned hex_digit(char c) noexcept {
-  const unsigned d = digit(c);
-  if (d < 10) return d;
-  const unsigned a = (unsigned(static_cast<unsigned char>(c)) | 0x20u) - 'a';
-  return a < 6 ? a + 10 : 16;
+  return integer_digits.values[static_cast<unsigned char>(c)];
+}
+// Keep sixteen significant nibbles and collect a sticky bit from the rest.
+// A block may start with zero only after a nonzero nibble was accumulated.
+inline const char* scan_hex_digits(const char* p, const char* last, u64& mant, int& digits,
+                                   i64& exponent, bool& sticky, bool fraction) noexcept {
+  const char* start = p;
+  if (!mant && p != last && *p == '0') p = skip_zeroes(p, last);
+  while (digits <= 8 && last - p >= 8) {
+    const u64 word = load_u64_unaligned(p);
+    if (!all_8_hex(word)) break;
+    mant = (mant << 32) | parse_8_hex(word);
+    digits += 8;
+    p += 8;
+  }
+  while (digits < 16 && p != last) {
+    const unsigned d = hex_digit(*p);
+    if (d >= 16) break;
+    mant = (mant << 4) | d;
+    ++digits;
+    ++p;
+  }
+  const char* kept = p;
+  if (digits == 16) {
+    while (last - p >= 8) {
+      const u64 word = load_u64_unaligned(p);
+      if (!all_8_hex(word)) break;
+      sticky |= word != 0x3030303030303030ULL;
+      p += 8;
+    }
+    while (p != last && hex_digit(*p) < 16) sticky |= *p++ != '0';
+  }
+  // Discarded integer digits and retained fraction digits are mutually exclusive.
+  const i64 places = fraction ? start - kept : p - kept;
+  constexpr i64 hi = (std::numeric_limits<i64>::max)(), lo = (std::numeric_limits<i64>::min)();
+  if (places) exponent = places > hi / 4 ? hi : places < lo / 4 ? lo : places * 4;
+  return p;
 }
 template <class T> inline fp_chars_result parse_hex(const char* first, const char* p, const char* last,
                                                    bool neg, T& value) noexcept {
@@ -493,23 +648,14 @@ template <class T> inline fp_chars_result parse_hex(const char* first, const cha
   u64 mant = 0;
   i64 exponent = 0;
   int digits = 0;
-  bool any = false, point = false, sticky = false;
-  while (p != last) {
-    const unsigned d = hex_digit(*p);
-    if (d >= 16) {
-      if (*p == '.' && !point) { point = true; ++p; continue; }
-      break;
-    }
-    any = true;
-    if (digits < 16) {
-      mant = (mant << 4) | d;
-      if (mant) ++digits;
-      if (point) exponent = saturated_add(exponent, -4);
-    } else {
-      sticky |= d != 0;
-      if (!point) exponent = saturated_add(exponent, 4);
-    }
-    ++p;
+  bool sticky = false;
+  const char* start = p;
+  p = scan_hex_digits(p, last, mant, digits, exponent, sticky, false);
+  bool any = p != start;
+  if (p != last && *p == '.') {
+    start = ++p;
+    p = scan_hex_digits(p, last, mant, digits, exponent, sticky, true);
+    any |= p != start;
   }
   if (!any) return {first, 1};
   if (p != last && (*p == 'p' || *p == 'P')) {
@@ -538,6 +684,13 @@ template <class T> inline fp_chars_result parse_hex(const char* first, const cha
   value = from_bits<T>(bits | (neg ? B::sign : 0));
   return {p, 0};
 }
+inline bool all_8_payload(u64 word) noexcept {
+  if (word & byte_highs) return false;
+  const u64 upper = word & 0xdfdfdfdfdfdfdfdfULL;
+  const u64 valid = ascii_range_lanes(word, '0', '9') | ascii_range_lanes(upper, 'A', 'Z') |
+                    ascii_range_lanes(word, '_', '_');
+  return (valid & byte_highs) == byte_highs;
+}
 inline bool iequal(const char* p, const char* literal, int n) noexcept {
   for (int i = 0; i < n; ++i) if ((static_cast<unsigned char>(p[i]) | 0x20) != literal[i]) return false;
   return true;
@@ -547,16 +700,20 @@ template <class T> CHFLOAT_NOINLINE inline fp_chars_result parse_special(const c
   using B = binary_traits<T>;
   if (last - p >= 3) {
     u64 special = 0;
-    if (iequal(p, "inf", 3)) {
+    if ((static_cast<unsigned char>(*p) | 0x20u) == 'i') {
+      if (!iequal(p + 1, "nf", 2)) return {first, 1};
       special = B::infinity;
-      p += last - p >= 8 && iequal(p, "infinity", 8) ? 8 : 3;
-    } else if (iequal(p, "nan", 3)) {
+      p += last - p >= 8 && iequal(p + 3, "inity", 5) ? 8 : 3;
+    } else if (iequal(p + 1, "an", 2)) {
       special = B::infinity | (B::hidden >> 1);
       p += 3;
       if (p != last && *p == '(') {
         const char* tail = p + 1;
-        while (tail != last && (is_digit(*tail) || *tail == '_' ||
-               (unsigned(static_cast<unsigned char>(*tail) | 0x20u) - 'a') < 26)) ++tail;
+        if (last - tail >= 16) {
+          while (last - tail >= 8 && all_8_payload(load_u64_unaligned(tail))) tail += 8;
+        }
+        while (tail != last && (is_digit(*tail) | (*tail == '_') |
+               ((unsigned(static_cast<unsigned char>(*tail) | 0x20u) - 'a') < 26))) ++tail;
         if (tail != last && *tail == ')') p = tail + 1;
       }
     }
@@ -570,25 +727,37 @@ template <class T> CHFLOAT_NOINLINE inline fp_chars_result parse_special(const c
 template <class T, unsigned Fmt> inline fp_chars_result parse_fp(const char* first, const char* last, T& value) noexcept {
   using B = binary_traits<T>;
   if (first == last) return {first, 1};
-  const char* p = first;
-  bool neg = false;
-  if (*p == '-' || *p == '+') { neg = *p == '-'; if (++p == last) return {first, 1}; }
-  const unsigned initial = static_cast<unsigned char>(*p) | 0x20u;
-  if (initial == 'i' || initial == 'n') return parse_special(first, p, last, neg, value);
+  const bool neg = *first == '-';
+  const char* p = first + (neg || *first == '+');
+  if (p == last) return {first, 1};
+  if ((Fmt == 3 || !is_digit(*p)) && *p != '.') {
+    const unsigned initial = static_cast<unsigned char>(*p) | 0x20u;
+    if (initial == 'i' || initial == 'n') return parse_special(first, p, last, neg, value);
+    if constexpr (Fmt != 3) return {first, 1};
+  }
   if constexpr (Fmt == 3) {
     return parse_hex(first, p, last, neg, value);
   } else {
-    const decimal d = scan_decimal(p, last, Fmt);
+    decimal d = scan_decimal(p, last);
+    finish_decimal(d, last, Fmt);
     if (!d.valid) return {first, 1};
-    if (d.mant <= 99999999 && u64(d.exp10) + 2 <= 2 && nearest_rounding_without_traps()) {
-      // w/10 and w/100 with w < 1e8 are separated from a binary32 midpoint
-      // by far more than a binary64 rounding error, unless exactly equal.
-      // Exact midpoint values here are also exactly representable in binary64.
-      double v = static_cast<double>(d.mant);
-      if (d.exp10 == -1) v /= 10.0;
-      else if (d.exp10 == -2) v /= 100.0;
-      const T rounded = static_cast<T>(v);
-      value = neg ? -rounded : rounded;
+    if (d.mant <= (u64(1) << B::precision) && u64(d.exp10) + 3 <= 3) {
+      u64 bits = 0;
+      if (d.mant) {
+        // A non-dyadic w / 10^k, k <= 3, is at least 1/(2*125) ulp from
+        // a midpoint. The high product has at least ten guard bits. A dyadic
+        // result is exact because the significant integer fits in T.
+        const int q = int(d.exp10);
+        const int z = lz64(d.mant);
+        const u64 hi = mul_64x64_to_128(d.mant << z, pow5_table[q - pow5_smallest_q].hi).hi;
+        const int upper = int(hi >> 63);
+        const int shift = upper + 64 - B::fraction - 3;
+        const u64 rounded = ((hi >> shift) + 1) >> 1;
+        // floor(log2(10^q)) is 0, -4, -7 or -10 in this window.
+        const int exponent = 62 + B::bias - z + upper + 3 * q - int(q < 0);
+        bits = (u64(exponent) << B::fraction) + rounded;
+      }
+      value = from_bits<T>(bits | (neg ? B::sign : 0));
       return {d.ptr, 0};
     }
     u64 bits = 0;

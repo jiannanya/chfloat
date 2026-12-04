@@ -47,7 +47,7 @@ chfloat::from_chars_ws(integer, integer + sizeof(integer) - 1, number, 16);
 
 `first` and `last` must describe a valid forward range in one buffer; null termination is unnecessary. Empty ranges, including `(nullptr, nullptr)`, are invalid input. For whitespace variants, failure positions are relative to the range after whitespace was skipped. Trailing input is intentionally allowed: check `r.ptr == last` when complete consumption is required.
 
-The `errc` and `chars_format` enum values belong to chfloat and must not be cast from the corresponding standard-library enums. Parsing preserves the active floating-point rounding mode and exception masks, but may set masked status flags such as inexact.
+The `errc` and `chars_format` enum values belong to chfloat and must not be cast from the corresponding standard-library enums. Conversion uses integer arithmetic and writes the result from its IEEE-754 bits, independently of the floating-point environment.
 
 ## Build and test
 
@@ -80,6 +80,10 @@ ctest --test-dir build-asan --output-on-failure
 
 On Windows this option enables ASan only. The installed sanitizer runtime must support the host Windows version. The allocation-counting executable runs separately without sanitizer interposition.
 
+### Comparing performance
+
+Configure a Release build with `-DCHFLOAT_BUILD_BENCHMARKS=ON` and `-DCHFLOAT_BASELINE_INCLUDE_DIR=/path/to/previous/include`. Run `chfloat_benchmark --n 75000 --iters 6 --runs 9 --seed 12345 --report report/comparison.md`. The benchmark alternates both versions in one process and reports the median paired speedup for each input shape and type. Use `--scenario` to repeat an individual measurement.
+
 ## Configuration
 
 | Option | Description |
@@ -89,11 +93,11 @@ On Windows this option enables ASan only. The installed sanitizer runtime must s
 
 Define these macros before including the header. Compact mode can also be enabled with `-DCHFLOAT_COMPACT=ON` in CMake. **Use the same macro configuration in every translation unit.**
 
-The parser has no mutable global state; threads may parse separate inputs and destinations concurrently. It reads the hardware floating-point control register (MXCSR on x86-64, FPCR on AArch64) only to decide whether short decimals may take a guarded fast path; every other target, and `CHFLOAT_FORCE_PORTABLE=1`, uses the integer path for all inputs.
+The parser has no mutable global state. Threads may parse separate inputs and destinations concurrently. The scanner processes bounded blocks with C++17 arithmetic, allowing the compiler to vectorize digit classification for the target CPU. `CHFLOAT_FORCE_PORTABLE=1` selects the portable arithmetic and scanning paths.
 
 ### Footprint
 
-The cached-power table is the only static data: 10,416 bytes by default, 5,208 bytes with `CHFLOAT_COMPACT=1`. Parsing allocates nothing from the heap and consumes a constant amount of stack; the widest path, exact decimal/midpoint comparison, uses a fixed 344-byte scratch buffer for `double` (52 bytes for `float`), independent of input length.
+The cached-power table occupies 10,416 bytes by default or 5,208 bytes with `CHFLOAT_COMPACT=1`. Integer and hexadecimal parsing share a 256-byte ASCII digit lookup. Parsing allocates nothing from the heap and consumes a constant amount of stack; the widest path, exact decimal/midpoint comparison, uses a fixed 344-byte scratch buffer for `double` (52 bytes for `float`), independent of input length.
 
 ## Integration
 

@@ -70,34 +70,37 @@ template <class T> result pack(T value, const char* end, std::string_view s, int
 int error_code(std::errc ec) {
   return ec == std::errc{} ? 0 : ec == std::errc::invalid_argument ? 1 : 2;
 }
-template <class T> result parse_ch(std::string_view s, int base) {
+template <class T, bool Hex = false> result parse_ch(std::string_view s, int base) {
   T v = 0;
   if constexpr (std::is_integral<T>::value) {
     auto r = chfloat::from_chars(s.data(), s.data() + s.size(), v, base);
     return pack(v, r.ptr, s, int(r.ec));
   } else {
-    auto r = chfloat::from_chars(s.data(), s.data() + s.size(), v);
+    auto r = chfloat::from_chars(s.data(), s.data() + s.size(), v,
+        Hex ? chfloat::chars_format::hex : chfloat::chars_format::general);
     return pack(v, r.ptr, s, int(r.ec));
   }
 }
-template <class T> result parse_std(std::string_view s, int base) {
+template <class T, bool Hex = false> result parse_std(std::string_view s, int base) {
   T v = 0;
   if constexpr (std::is_integral<T>::value) {
     auto r = std::from_chars(s.data(), s.data() + s.size(), v, base);
     return pack(v, r.ptr, s, error_code(r.ec));
   } else {
-    auto r = std::from_chars(s.data(), s.data() + s.size(), v);
+    auto r = std::from_chars(s.data(), s.data() + s.size(), v,
+        Hex ? std::chars_format::hex : std::chars_format::general);
     return pack(v, r.ptr, s, error_code(r.ec));
   }
 }
 #ifdef CHFLOAT_HAS_REFERENCE
-template <class T> result parse_reference(std::string_view s, int base) {
+template <class T, bool Hex = false> result parse_reference(std::string_view s, int base) {
   T v = 0;
   if constexpr (std::is_integral<T>::value) {
     const auto r = chfloat_reference::from_chars(s.data(), s.data() + s.size(), v, base);
     return pack(v, r.ptr, s, int(r.ec));
   } else {
-    const auto r = chfloat_reference::from_chars(s.data(), s.data() + s.size(), v);
+    const auto r = chfloat_reference::from_chars(s.data(), s.data() + s.size(), v,
+        Hex ? chfloat_reference::chars_format::hex : chfloat_reference::chars_format::general);
     return pack(v, r.ptr, s, int(r.ec));
   }
 }
@@ -192,7 +195,7 @@ struct options {
   int cpu = -1;
   std::string report = "report/benchmark.md", scenario;
 };
-enum class input_shape { normal, leading_zeroes, large_exponent, zero_exponent, integer_overflow, midpoint_tail };
+enum class input_shape { normal, leading_zeroes, large_exponent, zero_exponent, integer_overflow, midpoint_tail, hex_float, delimited };
 struct scenario {
   const char* name;
   int int_max, frac_max, exp_min, exp_max, base;
@@ -214,13 +217,15 @@ dataset generate(const scenario& sc, const options& opt) {
       if (rng() & 1) s += '-';
       const int ints = 1 + int(rng() % unsigned(sc.int_max));
       const int fracs = int(rng() % unsigned(sc.frac_max + 1));
-      for (int j = 0; j < ints; ++j) s += char('0' + (j ? rng() % 10 : 1 + rng() % 9));
+      constexpr char digits[] = "0123456789abcdef";
+      const unsigned radix = sc.shape == input_shape::hex_float ? 16 : 10;
+      for (int j = 0; j < ints; ++j) s += digits[j ? rng() % radix : 1 + rng() % (radix - 1)];
       if (fracs) {
         s += '.';
-        for (int j = 0; j < fracs; ++j) s += char('0' + rng() % 10);
+        for (int j = 0; j < fracs; ++j) s += digits[rng() % radix];
       }
       const int exponent = sc.exp_min + int(rng() % unsigned(sc.exp_max - sc.exp_min + 1));
-      if (exponent) { s += 'e'; s += std::to_string(exponent); }
+      if (exponent) { s += radix == 16 ? 'p' : 'e'; s += std::to_string(exponent); }
     }
     switch (sc.shape) {
       case input_shape::leading_zeroes: s.insert(s[0] == '-' ? 1 : 0, 256, '0'); break;
@@ -229,6 +234,7 @@ dataset generate(const scenario& sc, const options& opt) {
         s.append(256, '9');
         break;
       case input_shape::zero_exponent: s += "e-"; s.append(256, '0'); s += '2'; break;
+      case input_shape::delimited: s += ",12345678901234567890123456789012"; break;
       case input_shape::integer_overflow: s.append(256, '9'); break;
       case input_shape::midpoint_tail:
         s = rng() & 1 ? "1.000000059604644775390625" : "1.00000000000000011102230246251565404236316680908203125";
@@ -244,17 +250,17 @@ dataset generate(const scenario& sc, const options& opt) {
   data.bytes.shrink_to_fit();
   return data;
 }
-template <class T> void benchmark_type(std::vector<row>& rows, const char* type, const dataset& data, const scenario& sc, const options& opt) {
+template <class T, bool Hex = false> void benchmark_type(std::vector<row>& rows, const char* type, const dataset& data, const scenario& sc, const options& opt) {
   std::vector<result> reference;
   reference.reserve(data.offsets.size());
-  for (std::size_t i = 0; i < data.offsets.size(); ++i) reference.push_back(parse_std<T>(data.at(i), sc.base));
+  for (std::size_t i = 0; i < data.offsets.size(); ++i) reference.push_back(parse_std<T, Hex>(data.at(i), sc.base));
 #ifdef CHFLOAT_HAS_REFERENCE
-  measure_pair(rows, type, data, reference, opt.iters, opt.runs, sc.base, parse_ch<T>, parse_reference<T>);
+  measure_pair(rows, type, data, reference, opt.iters, opt.runs, sc.base, parse_ch<T, Hex>, parse_reference<T, Hex>);
 #else
-  rows.push_back(measure(std::string("chfloat<") + type + ">", data, reference, opt.iters, opt.runs, sc.base, parse_ch<T>));
+  rows.push_back(measure(std::string("chfloat<") + type + ">", data, reference, opt.iters, opt.runs, sc.base, parse_ch<T, Hex>));
 #endif
-  rows.push_back(measure(std::string("std::from_chars<") + type + ">", data, reference, opt.iters, opt.runs, sc.base, parse_std<T>));
-  if constexpr (std::is_floating_point<T>::value) {
+  rows.push_back(measure(std::string("std::from_chars<") + type + ">", data, reference, opt.iters, opt.runs, sc.base, parse_std<T, Hex>));
+  if constexpr (std::is_floating_point<T>::value && !Hex) {
     rows.push_back(measure(std::is_same<T, float>::value ? "std::strtof" : "std::strtod", data, reference, opt.iters, opt.runs, sc.base, parse_c<T>));
 #ifdef CHFLOAT_HAS_FAST_FLOAT
     rows.push_back(measure(std::string("fast_float<") + type + ">", data, reference, opt.iters, opt.runs, sc.base, [](std::string_view s, int) {
@@ -301,6 +307,10 @@ int main(int argc, char** argv) try {
   const scenario scenarios[] = {
     {"mixed", 8, 8, -30, 30, 0}, {"short_no_exp", 6, 2, 0, 0, 0}, {"long_frac", 16, 32, -30, 30, 0},
     {"wide_range", 19, 60, -350, 310, 0}, {"integer_decimal", 20, 0, 0, 0, 10}, {"integer_hex", 16, 0, 0, 0, 16},
+    {"integer_binary", 64, 0, 0, 0, 2}, {"integer_octal", 22, 0, 0, 0, 8}, {"integer_base36", 13, 0, 0, 0, 36},
+    {"hex_float", 4, 10, -50, 50, 0, input_shape::hex_float},
+    {"hex_long", 32, 96, -50, 50, 0, input_shape::hex_float},
+    {"delimited", 6, 2, 0, 0, 0, input_shape::delimited},
     {"leading_zeroes", 8, 8, 0, 0, 0, input_shape::leading_zeroes},
     {"large_exponent", 8, 8, 0, 0, 0, input_shape::large_exponent},
     {"zero_exponent", 8, 8, 0, 0, 0, input_shape::zero_exponent},
@@ -360,7 +370,10 @@ int main(int argc, char** argv) try {
     const auto data = generate(sc, opt);
     std::vector<row> rows;
     if (sc.base) benchmark_type<long long>(rows, "int64", data, sc, opt);
-    else { benchmark_type<double>(rows, "double", data, sc, opt); benchmark_type<float>(rows, "float", data, sc, opt); }
+    else if (sc.shape == input_shape::hex_float) {
+      benchmark_type<double, true>(rows, "double", data, sc, opt);
+      benchmark_type<float, true>(rows, "float", data, sc, opt);
+    } else { benchmark_type<double>(rows, "double", data, sc, opt); benchmark_type<float>(rows, "float", data, sc, opt); }
     report << "## " << sc.name << "\n\nInput bytes: " << data.payload << "; dataset allocated bytes: " << data.storage() << ".\n\n"
            << "| Parser | Median s | Min s | Max s | M items/s | MiB/s | Mismatches | Paired speedup |\n"
            << "|---|---:|---:|---:|---:|---:|---:|---:|\n";

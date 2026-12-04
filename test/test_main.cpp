@@ -1,4 +1,7 @@
 #include <chfloat/chfloat.h>
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(CHFLOAT_FORCE_PORTABLE)
+#include <xmmintrin.h>
+#endif
 #include <array>
 #include <cfenv>
 #include <charconv>
@@ -248,7 +251,7 @@ void short_decimal_rounding() {
   std::mt19937 rng(0x98512);
   for (unsigned i = 0; i < 100000; ++i) {
     const unsigned mantissa = i < 50000 ? i : rng() % 100000000;
-    for (unsigned scale = 0; scale <= 2; ++scale) {
+    for (unsigned scale = 0; scale <= 3; ++scale) {
       char buffer[32];
       char* end = std::to_chars(buffer, buffer + 24, mantissa).ptr;
       *end++ = 'e'; *end++ = '-'; *end++ = char('0' + scale);
@@ -273,6 +276,16 @@ void short_decimal_rounding() {
       }
     }
   }
+  for (int precision : {24, 53}) {
+    for (int delta = -128; delta <= 128; ++delta) {
+      const auto mant = (std::int64_t(1) << precision) + delta;
+      for (int q = -4; q <= 1; ++q) {
+        const auto text = std::to_string(mant) + "e" + std::to_string(q);
+        compare<float>(text);
+        compare<double>(text);
+      }
+    }
+  }
 #if (defined(_M_X64) || defined(__x86_64__)) && !defined(CHFLOAT_FORCE_PORTABLE)
   const unsigned previous_csr = _mm_getcsr();
   // Unmask the inexact exception. The parser must use its integer path and
@@ -287,8 +300,7 @@ void short_decimal_rounding() {
   CHECK((resulting_csr & 0x3fu) == 0);
 #elif (defined(_M_ARM64) || defined(__aarch64__)) && !defined(CHFLOAT_FORCE_PORTABLE)
   // Enable the inexact trap (FPCR IXE) and clear the cumulative exception
-  // flags. The parser must notice the unmasked exception, stay on its integer
-  // path, and not raise a floating-point trap for decimal 0.1.
+  // flags. Parsing decimal 0.1 must preserve the control word.
   const unsigned previous_fpcr = test_read_fpcr();
   test_write_fpcr((previous_fpcr & ~(0x9f00u | 0x9fu)) | (1u << 12));
   const char text[] = "0.1";
@@ -313,6 +325,48 @@ template <class T> void exact_midpoints() {
       CHECK(r.ec == (c.range_error ? chfloat::errc::result_out_of_range : chfloat::errc::ok));
       CHECK(bits(value) == (c.range_error ? bits(T(123)) : expected));
       ++comparisons;
+    }
+  }
+}
+// Move the point across the 16-byte scan, the 19 retained digits and the
+// midpoint comparison groups. The exact expected bits come from Python.
+template <class T> void midpoint_point_positions() {
+  for (const auto& c : midpoint_cases) {
+    if (c.is_double != std::is_same<T, double>::value) continue;
+    const std::string source(c.text);
+    const auto end = source.find('e');
+    if (end < 21 || end > 90) continue;
+    const int exponent = std::stoi(source.substr(end + 1));
+    for (std::size_t point : {0u, 1u, 15u, 16u, 18u, 19u, 20u}) {
+      const auto text = "000" + source.substr(0, point) + "." + source.substr(point, end - point)
+                      + "e" + std::to_string(exponent + int(end - point)) + "!";
+      T value = T(123);
+      const auto r = chfloat::from_chars(text.data(), text.data() + text.size(), value);
+      CHECK(r.ptr == text.data() + text.size() - 1);
+      CHECK(r.ec == (c.range_error ? chfloat::errc::result_out_of_range : chfloat::errc::ok));
+      CHECK(bits(value) == (c.range_error ? bits(T(123)) : c.expected));
+      ++comparisons;
+    }
+  }
+}
+void floating_block_boundaries() {
+  for (unsigned first = 1; first < 15; ++first) {
+    for (unsigned second = first + 1; second < 16; ++second) {
+      std::string text(24, '7');
+      text[first] = text[second] = '.';
+      compare<float>(text);
+      compare<double>(text);
+    }
+  }
+  for (unsigned lane = 0; lane < 24; ++lane) {
+    for (unsigned byte = 0; byte < 256; ++byte) {
+      char text[] = "123456789012345678901234.567p-4";
+      text[lane] = static_cast<char>(byte);
+      const std::string_view input(text, sizeof(text) - 1);
+      for (auto fmt : {chfloat::chars_format::general, chfloat::chars_format::hex}) {
+        compare<float>(input, fmt);
+        compare<double>(input, fmt);
+      }
     }
   }
 }
@@ -423,6 +477,40 @@ void integer_hex_boundaries() {
     delete[] raw;
   }
 }
+void bit_integer_boundaries() {
+  for (int base : {2, 8, 16}) {
+    const char largest = "0123456789abcdef"[base - 1];
+    for (int length = 7; length <= 66; ++length) {
+      for (char first : {'1', largest}) {
+        const std::string text = "-000" + std::string(1, first) + std::string(length - 1, largest) + "!";
+        compare_integer_buffer<std::int32_t>(text, base);
+        compare_integer_buffer<std::int64_t>(text, base);
+        compare_integer_buffer<std::uint64_t>(std::string_view(text).substr(1), base);
+      }
+    }
+  }
+}
+void ascii_block_boundaries() {
+  for (int lane = 0; lane < 8; ++lane) {
+    for (unsigned byte = 0; byte < 256; ++byte) {
+      char spaces[] = "  \t\r\n\f\v   7";
+      spaces[2 + lane] = static_cast<char>(byte);
+      const char* last = spaces + sizeof(spaces) - 1;
+      const char* expected = spaces;
+      while (expected != last && (*expected == ' ' || (*expected >= '\t' && *expected <= '\r'))) ++expected;
+      CHECK(chfloat::detail::skip_leading_ascii_spaces(spaces, last) == expected);
+
+      char payload[] = "nan(a0Z_z9BqA0Z_z9Bq)!";
+      payload[4 + lane] = static_cast<char>(byte);
+      const bool allowed = (byte >= '0' && byte <= '9') || (byte >= 'A' && byte <= 'Z') ||
+                           (byte >= 'a' && byte <= 'z') || byte == '_';
+      double value = 0;
+      const auto got = chfloat::from_chars(payload, payload + sizeof(payload) - 1, value);
+      const int consumed = allowed ? 21 : byte == ')' ? 5 + lane : 3;
+      CHECK(got.ec == chfloat::errc::ok && std::isnan(value) && got.ptr == payload + consumed);
+    }
+  }
+}
 void hex_block_helpers() {
   // Exhaustively check the eight-digit probe and value conversion for every
   // byte in every lane against a scalar reference.
@@ -462,10 +550,14 @@ int main(int argc, char** argv) {
   rounding_modes();
   short_decimal_rounding();
   exact_midpoints<float>(); exact_midpoints<double>();
+  midpoint_point_positions<float>(); midpoint_point_positions<double>();
+  floating_block_boundaries();
   arbitrary_buffers();
   long_run_boundaries();
   integer_byte_boundaries();
   integer_hex_boundaries();
+  bit_integer_boundaries();
+  ascii_block_boundaries();
   hex_block_helpers();
   for (unsigned i = 0; i < 256; ++i) {
     unsigned value = 99;
